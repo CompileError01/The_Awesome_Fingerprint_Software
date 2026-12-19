@@ -23,6 +23,10 @@
 	/Doors
 		- Door01.json
 		- Door02.json
+
+	/Fingerprints
+		- 1.bin       (named by finger ID, unique across all users;
+		- 2.bin        listed in the owning user's "fingerIds")
 	
 	/Logs
 		- Auth.log

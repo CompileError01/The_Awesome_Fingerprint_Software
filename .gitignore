@@ -1,1 +1,6 @@
 **/target/
+
+# runtime logs
+Database/Logs/
+Database/Sync/
+Backend/door_secret.txt

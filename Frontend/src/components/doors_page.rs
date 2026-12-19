@@ -3,6 +3,8 @@ use yew::prelude::*;
 use serde::{Deserialize, Serialize};
 use web_sys::{window, HtmlInputElement};
 use gloo_net::http::Request;
+use crate::config::api;
+use super::notice::{error as notice_error, success as notice_success, NoticeSender};
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 struct Door {
@@ -18,6 +20,7 @@ struct Door {
 pub fn doors_page() -> Html {
 
     // Holds all doors returned by the API
+    let notify = use_context::<NoticeSender>().expect("NoticeSender context not found");
     let doors = use_state(Vec::<Door>::new);
 
     {
@@ -68,7 +71,9 @@ pub fn doors_page() -> Html {
         let door_description_input_ref = door_description_input_ref.clone();
         let doors = doors.clone();
 
+        let notify = notify.clone();
         Callback::from(move |_| {
+            let notify = notify.clone();
 
             let door_name_input_ref = door_name_input_ref.clone();
             let door_ip_input_ref = door_ip_input_ref.clone();
@@ -102,14 +107,17 @@ pub fn doors_page() -> Html {
 
             if !name.is_empty() {
 
+                let notify = notify.clone();
+
                 spawn_local(async move {
 
-                    add_door(
-                        id,
-                        name,
-                        ip_addr,
-                        description,
-                    ).await;
+                    if add_door(id, name, ip_addr, description).await {
+                        notify.emit(notice_success("Door added."));
+                    } else {
+                        notify.emit(notice_error(
+                            "Could not add door. The ID may already exist or the server rejected the request.",
+                        ));
+                    }
 
                     refresh_doors(doors).await;
 
@@ -119,13 +127,30 @@ pub fn doors_page() -> Html {
 
             } else {
 
-                window()
-                    .unwrap()
-                    .alert_with_message(
-                        "Please enter a door name!"
-                    )
-                    .unwrap();
+                notify.emit(notice_error("Please enter a door name."));
             }
+        })
+    };
+
+    let update_doors_button_event = {
+        let notify = notify.clone();
+
+        Callback::from(move |_| {
+            let notify = notify.clone();
+
+            spawn_local(async move {
+                let result = Request::post(&api("/update-doors"))
+                    .credentials(web_sys::RequestCredentials::Include)
+                    .send()
+                    .await;
+
+                match result {
+                    Ok(response) if response.ok() => {
+                        notify.emit(notice_success("Doors were asked to update."))
+                    }
+                    _ => notify.emit(notice_error("Could not ask the doors to update.")),
+                }
+            });
         })
     };
 
@@ -133,7 +158,9 @@ pub fn doors_page() -> Html {
 
         let doors = doors.clone();
 
+        let notify = notify.clone();
         Callback::from(move |id: u32| {
+            let notify = notify.clone();
 
             let doors = doors.clone();
 
@@ -147,9 +174,15 @@ pub fn doors_page() -> Html {
 
             if confirmed {
 
+                let notify = notify.clone();
+
                 spawn_local(async move {
 
-                    delete_door(id).await;
+                    if delete_door(id).await {
+                        notify.emit(notice_success("Door deleted."));
+                    } else {
+                        notify.emit(notice_error("Could not delete door."));
+                    }
 
                     refresh_doors(doors).await;
 
@@ -265,6 +298,10 @@ pub fn doors_page() -> Html {
                     onclick={open_add_panel}
                 >
                     {"Add Door"}
+                </button>
+
+                <button onclick={update_doors_button_event}>
+                    {"Update doors"}
                 </button>
 
 
@@ -399,20 +436,18 @@ async fn refresh_doors(doors: UseStateHandle<Vec<Door>>) {
 async fn fetch_door_data() -> Vec<Door> {
 
     let response = Request::get(
-        "https://127.0.0.1:8000/doors-data"
+        &api("/doors-data")
     )
     .credentials(
         web_sys::RequestCredentials::Include
     )
     .send()
-    .await
-    .unwrap();
+    .await;
 
-
-    response
-        .json::<Vec<Door>>()
-        .await
-        .unwrap()
+    match response {
+        Ok(response) => response.json::<Vec<Door>>().await.unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
 }
 
 
@@ -421,57 +456,41 @@ async fn add_door(
     name: String,
     ip_addr: String,
     description: String,
-) {
+) -> bool {
+    let door = Door {
+        id,
+        name,
+        status: "Closed".to_string(),
+        ip_addr,
+        description,
+    };
 
-    let response = Request::put(
-        format!(
-            "https://127.0.0.1:8000/add-door/{}",
-            id
-        )
-        .as_str()
-    )
-    .credentials(
-        web_sys::RequestCredentials::Include
-    )
-    .header(
-        "Content-Type",
-        "application/json"
-    )
-    .body(
-        serde_json::to_string(
-            &Door {
-                id,
-                name,
-                status: "Closed".to_string(),
-                ip_addr,
-                description,
-            }
-        )
-        .unwrap()
-    )
-    .expect("Wrong formatting!")
-    .send()
-    .await
-    .unwrap();
+    let Ok(body) = serde_json::to_string(&door) else {
+        return false;
+    };
+
+    match Request::put(&api(&format!("/add-door/{id}")))
+        .credentials(web_sys::RequestCredentials::Include)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .expect("Wrong formatting!")
+        .send()
+        .await
+    {
+        Ok(response) => response.ok(),
+        Err(_) => false,
+    }
 }
 
-async fn delete_door(
-    id: u32
-) {
-
-    let response = Request::delete(
-        format!(
-            "https://127.0.0.1:8000/delete-door/{}",
-            id
-        )
-        .as_str()
-    )
-    .credentials(
-        web_sys::RequestCredentials::Include
-    )
-    .send()
-    .await
-    .unwrap();
+async fn delete_door(id: u32) -> bool {
+    match Request::delete(&api(&format!("/delete-door/{id}")))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+    {
+        Ok(response) => response.ok(),
+        Err(_) => false,
+    }
 }
 
 fn find_highest_door_id(

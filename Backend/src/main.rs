@@ -2,6 +2,8 @@
 extern crate rocket;
 
 mod doors;
+mod logs;
+mod sync;
 
 use rocket::fs::TempFile;
 use rocket::http::{Cookie, CookieJar, SameSite, Status};
@@ -46,7 +48,7 @@ fn default_schedule() -> [DaySchedule; 7] {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "camelCase")]
-struct DoorAccess {
+pub struct DoorAccess {
     #[serde(alias = "door_id")]
     door_id: u32,
     #[serde(default, alias = "always_allowed")]
@@ -57,7 +59,7 @@ struct DoorAccess {
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 #[serde(rename_all = "camelCase")]
-struct User {
+pub struct User {
     id: u32,
     #[serde(alias = "first_name")]
     first_name: String,
@@ -72,22 +74,14 @@ struct User {
     expires_on: Option<String>,
     #[serde(default, alias = "door_access")]
     door_access: Vec<DoorAccess>,
-    // One ID per enrolled finger. For now always `[id]`.
+    // One ID per enrolled finger. A finger ID is unique across all users and
+    // is also the name of the template file (`Database/Fingerprints/<id>.bin`).
+    // Only the finger routes change this list; editing a user keeps it as is.
     #[serde(default, alias = "finger_ids")]
     finger_ids: Vec<u32>,
     // Minutes the door stays open when a group leader presses the button.
     #[serde(default, alias = "open_duration")]
     open_duration: u32,
-}
-
-impl User {
-    // Until multiple fingers can be enrolled, the only finger ID is the user ID.
-    fn normalized(mut self) -> Self {
-        if self.finger_ids.is_empty() {
-            self.finger_ids = vec![self.id];
-        }
-        self
-    }
 }
 
 #[get("/get-auth-state")]
@@ -136,12 +130,12 @@ fn verify_login(data: Json<PanelUser>, cookies: &CookieJar<'_>) -> Status {
                 .max_age(cookie::time::Duration::seconds(60 * 60));
             cookies.add_private(doer_cookie);
 
-            log("Access Granted".to_string(), username);
+            log_auth("Login granted".to_string(), username);
             return Status::Ok;
         }
     }
 
-    log("Access Denied".to_string(), username);
+    log_auth("Login denied".to_string(), username);
     Status::Unauthorized
 }
 
@@ -166,7 +160,7 @@ fn users_data(cookies: &CookieJar<'_>) -> Result<Json<Vec<User>>, Status> {
         };
 
         if let Ok(user) = serde_json::from_str::<User>(&content) {
-            users.push(user.normalized());
+            users.push(user);
         }
     }
 
@@ -184,28 +178,24 @@ fn add_user(id: u32, user: Json<User>, cookies: &CookieJar<'_>) -> Status {
         return Status::BadRequest;
     }
 
-    let directory = users_directory();
-
-    if fs::create_dir_all(&directory).is_err() {
+    if fs::create_dir_all(users_directory()).is_err() {
         return Status::InternalServerError;
     }
 
-    let path = directory.join(format!("{id}.json"));
-
-    if path.exists() {
+    if users_directory().join(format!("{id}.json")).exists() {
         return Status::Conflict;
     }
 
-    let json = match serde_json::to_string_pretty(&(*user).clone().normalized()) {
-        Ok(value) => value,
-        Err(_) => return Status::InternalServerError,
-    };
+    // Fingers are only added by enrolling them, never by the add request.
+    let mut new_user = (*user).clone();
+    new_user.finger_ids.clear();
 
-    if fs::write(path, json).is_err() {
+    if write_user(&new_user).is_err() {
         return Status::InternalServerError;
     }
 
     log(format!("Added user: {id}"), get_doer(cookies));
+    sync::notify_doors(format!("user {id} added"));
     Status::Ok
 }
 
@@ -216,11 +206,17 @@ fn delete_user(id: u32, cookies: &CookieJar<'_>) -> Status {
     }
 
     let path = users_directory().join(format!("{id}.json"));
+    let finger_ids = read_user(id).map(|user| user.finger_ids).unwrap_or_default();
 
     match fs::remove_file(path) {
         Ok(_) => {
+            for finger_id in finger_ids {
+                let _ = fs::remove_file(finger_path(finger_id));
+            }
+            // Template location used before users could have several fingers.
             let _ = fs::remove_file(users_directory().join(format!("{id}.bin")));
             log(format!("Deleted user: {id}"), get_doer(cookies));
+            sync::notify_doors(format!("user {id} deleted"));
             Status::Ok
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Status::NotFound,
@@ -238,45 +234,177 @@ fn edit_user(id: u32, user: Json<User>, cookies: &CookieJar<'_>) -> Status {
         return Status::BadRequest;
     }
 
-    let directory = users_directory();
-    let path = directory.join(format!("{id}.json"));
-
-    if !path.exists() {
+    let Some(stored) = read_user(id) else {
         return Status::NotFound;
-    }
-
-    let json = match serde_json::to_string_pretty(&(*user).clone().normalized()) {
-        Ok(value) => value,
-        Err(_) => return Status::InternalServerError,
     };
 
-    if fs::write(path, json).is_err() {
+    // Fingers are managed by the finger routes, so an edit must not change them
+    // (the panel may hold an outdated list).
+    let mut edited = (*user).clone();
+    edited.finger_ids = stored.finger_ids;
+
+    if write_user(&edited).is_err() {
         return Status::InternalServerError;
     }
 
     log(format!("Edited user: {id}"), get_doer(cookies));
+    sync::notify_doors(format!("user {id} edited"));
     Status::Ok
 }
 
+// ---------------------------------------------------------------------------
+// Fingerprints
+//
+// A user can have several fingers. Every finger has an ID that is unique across
+// all users; the template is stored as `Database/Fingerprints/<finger_id>.bin`
+// and the ID is listed in the owning user's `fingerIds`.
+//
+// Enrolling a finger:
+//   1. The panel asks `GET /next-finger-id` for a free finger ID.
+//   2. The panel calls the door: `GET /enroll-start/<user_id>/<finger_id>`.
+//   3. The door POSTs the template to `/enroll-finished/<user_id>/<finger_id>`
+//      (or reports a problem to `/enroll-error/<user_id>/<finger_id>`).
+// ---------------------------------------------------------------------------
+
+// The lowest finger ID that no user has yet.
+#[get("/next-finger-id")]
+fn next_finger_id(cookies: &CookieJar<'_>) -> Result<Json<u32>, Status> {
+    check_session(cookies)?;
+    Ok(Json(lowest_free_finger_id()))
+}
+
 // The controller uploads the captured fingerprint template here.
-#[post("/enroll-finished/<id>", data = "<fingerprint_file>")]
-async fn enroll_finished(mut fingerprint_file: TempFile<'_>, id: u32) -> Status {
-    if !users_directory().join(format!("{id}.json")).exists() {
+#[post("/enroll-finished/<user_id>/<finger_id>", data = "<fingerprint_file>")]
+async fn enroll_finished(
+    mut fingerprint_file: TempFile<'_>,
+    user_id: u32,
+    finger_id: u32,
+) -> Status {
+    if finger_id == 0 {
+        return Status::BadRequest;
+    }
+
+    let Some(mut user) = read_user(user_id) else {
+        return Status::NotFound;
+    };
+
+    // A finger ID may only belong to one user.
+    if read_all_users()
+        .iter()
+        .any(|other| other.id != user_id && other.finger_ids.contains(&finger_id))
+    {
+        return Status::Conflict;
+    }
+
+    if fs::create_dir_all(fingerprints_directory()).is_err() {
+        return Status::InternalServerError;
+    }
+
+    // Enrolling an existing finger ID again replaces its template.
+    if fingerprint_file.copy_to(finger_path(finger_id)).await.is_err() {
+        return Status::InternalServerError;
+    }
+
+    if !user.finger_ids.contains(&finger_id) {
+        user.finger_ids.push(finger_id);
+        user.finger_ids.sort();
+
+        if write_user(&user).is_err() {
+            return Status::InternalServerError;
+        }
+    }
+
+    log(
+        format!("Fingerprint {finger_id} enrolled for user: {user_id}"),
+        "Door controller".to_string(),
+    );
+    sync::notify_doors(format!("fingerprint {finger_id} of user {user_id} enrolled"));
+    Status::Ok
+}
+
+// The controller reports a failed enrollment here.
+#[post("/enroll-error/<user_id>/<finger_id>", data = "<message>")]
+fn enroll_error(user_id: u32, finger_id: u32, message: String) -> Status {
+    log(
+        format!(
+            "Fingerprint {finger_id} enrollment failed for user {user_id}: {}",
+            message.trim()
+        ),
+        "Door controller".to_string(),
+    );
+    Status::Ok
+}
+
+#[delete("/delete-finger/<user_id>/<finger_id>")]
+fn delete_finger(user_id: u32, finger_id: u32, cookies: &CookieJar<'_>) -> Status {
+    if let Err(status) = check_session(cookies) {
+        return status;
+    }
+
+    let Some(mut user) = read_user(user_id) else {
+        return Status::NotFound;
+    };
+
+    if !user.finger_ids.contains(&finger_id) {
         return Status::NotFound;
     }
 
-    let path = users_directory().join(format!("{id}.bin"));
+    user.finger_ids.retain(|id| *id != finger_id);
 
-    match fingerprint_file.copy_to(path).await {
-        Ok(_) => {
-            log(
-                format!("Fingerprint enrolled for user: {id}"),
-                "Door controller".to_string(),
-            );
-            Status::Ok
-        }
-        Err(_) => Status::InternalServerError,
+    if write_user(&user).is_err() {
+        return Status::InternalServerError;
     }
+
+    let _ = fs::remove_file(finger_path(finger_id));
+
+    log(
+        format!("Deleted fingerprint {finger_id} of user: {user_id}"),
+        get_doer(cookies),
+    );
+    sync::notify_doors(format!("fingerprint {finger_id} of user {user_id} deleted"));
+    Status::Ok
+}
+
+fn fingerprints_directory() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("Database")
+        .join("Fingerprints")
+}
+
+pub fn finger_path(finger_id: u32) -> PathBuf {
+    fingerprints_directory().join(format!("{finger_id}.bin"))
+}
+
+fn read_user(id: u32) -> Option<User> {
+    let content = fs::read_to_string(users_directory().join(format!("{id}.json"))).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn write_user(user: &User) -> std::io::Result<()> {
+    let json = serde_json::to_string_pretty(user).map_err(std::io::Error::other)?;
+    fs::write(users_directory().join(format!("{}.json", user.id)), json)
+}
+
+pub fn read_all_users() -> Vec<User> {
+    fs::read_dir(users_directory())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|x| x.to_str()) == Some("json"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|content| serde_json::from_str::<User>(&content).ok())
+        .collect()
+}
+
+fn lowest_free_finger_id() -> u32 {
+    let used: std::collections::HashSet<u32> = read_all_users()
+        .into_iter()
+        .flat_map(|user| user.finger_ids)
+        .collect();
+
+    (1..).find(|id| !used.contains(id)).unwrap_or(u32::MAX)
 }
 
 fn users_directory() -> PathBuf {
@@ -286,22 +414,28 @@ fn users_directory() -> PathBuf {
         .join("Users")
 }
 
-fn check_session(cookies: &CookieJar<'_>) -> Result<(), Status> {
+pub fn check_session(cookies: &CookieJar<'_>) -> Result<(), Status> {
     match cookies.get_private("session") {
         Some(cookie) if cookie.value() == "valid_session_cookie" => Ok(()),
         _ => Err(Status::Unauthorized),
     }
 }
 
-fn get_doer(cookies: &CookieJar<'_>) -> String {
+pub fn get_doer(cookies: &CookieJar<'_>) -> String {
     cookies
         .get_private("doer")
         .map(|cookie| cookie.value().to_string())
         .unwrap_or_else(|| "Unknown".to_string())
 }
 
-fn log(event: String, doer: String) {
-    println!("[{}] {} - {}", chrono::Local::now(), doer, event);
+// Configuration changes go to Conf.log.
+pub fn log(event: String, doer: String) {
+    logs::write_log(logs::LogKind::Conf, &event, &doer);
+}
+
+// Login attempts and door events go to Auth.log.
+fn log_auth(event: String, doer: String) {
+    logs::write_log(logs::LogKind::Auth, &event, &doer);
 }
 
 fn get_panel_users_file_names() -> Vec<PathBuf> {
@@ -320,6 +454,9 @@ fn get_panel_users_file_names() -> Vec<PathBuf> {
 
 #[launch]
 fn rocket() -> _ {
+    // Creates the door secret on first start so it can be copied to the doors.
+    sync::door_secret();
+
     let cors = CorsOptions {
         allowed_origins: AllowedOrigins::all(),
         allowed_headers: AllowedHeaders::all(),
@@ -344,6 +481,18 @@ fn rocket() -> _ {
                 doors::add_door_route,
                 doors::delete_door_route,
                 enroll_finished,
+                enroll_error,
+                next_finger_id,
+                delete_finger,
+                logs::get_logs,
+                logs::clear_logs,
+                sync::update_doors,
+                sync::update_finished,
+                sync::update_error,
+                sync::get_revision,
+                sync::get_manifest,
+                sync::get_fingerprint,
+                sync::get_sync_state,
             ],
         )
 }

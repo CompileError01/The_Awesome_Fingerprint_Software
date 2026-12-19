@@ -7,18 +7,21 @@
 - [x] Add log messages
 - [x] Replace doer for logging (maybe with cookies)
 - [x] Stop dos attacking myself
-- [ ] Implement log clearing for performance
+- [x] Implement log clearing for performance
 - [x] Use cookies for a session
 - [x] Updating file paths to work on every system
 - [x] Sort users in id order in front end
-- [ ] Make Ip and port more changable more easily 
-- [ ] Integrate adding new fingerprint data into database
+- [x] Make Ip and port more changable more easily 
+- [x] Integrate adding new fingerprint data into database
 - [ ] Proper Error handling
 - [x] Make safeguards for adding user panel
 - [x] Reloading and returning to the same page
-- [ ] Show success/error messages when a http request is sent to the back end
-- [ ] make default door for fingerprint enrollment so fritz stops complaining
-- [ ] remove email
-- [ ] re purpose deleted ids so fritz stops complaining
-- [ ] add flags for different kinds of groups f.e. admin, group leader
-- [ ] add expiration date for users
+- [x] Show success/error messages when a http request is sent to the back end
+- [x] make default door for fingerprint enrollment so fritz stops complaining
+- [x] remove email
+- [x] re purpose deleted ids so fritz stops complaining
+- [x] add flags for different kinds of groups f.e. admin, group leader
+- [x] add expiration date for users
+- [x] multiple fingerprints per user
+- [x] synchronisation server side (revision, manifest, shared secret)
+- [ ] synchronisation door side (Pi client, see [[Synchronisation]])

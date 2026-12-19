@@ -35,6 +35,22 @@ fn check_session(
     Ok(())
 }
 
+// All readable door files, sorted by id.
+pub fn load_doors() -> Vec<Door> {
+    let mut doors: Vec<Door> = fs::read_dir(doors_directory())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().and_then(|x| x.to_str()) == Some("json"))
+        .filter_map(|path| fs::read_to_string(path).ok())
+        .filter_map(|content| serde_json::from_str::<Door>(&content).ok())
+        .collect();
+
+    doors.sort_by_key(|door| door.id);
+    doors
+}
+
 #[get("/doors-data")]
 pub fn doors_data(
     cookies: &rocket::http::CookieJar<'_>,
@@ -139,6 +155,7 @@ pub async fn add_door_route(
         format!("Added door: {}", id),
         crate::get_doer(cookies),
     );
+    crate::sync::notify_doors(format!("door {id} added"));
 
     Status::Ok
 }
@@ -160,6 +177,7 @@ pub async fn delete_door_route(
                 format!("Deleted door: {}", id),
                 crate::get_doer(cookies),
             );
+            crate::sync::notify_doors(format!("door {id} deleted"));
 
             Status::Ok
         }

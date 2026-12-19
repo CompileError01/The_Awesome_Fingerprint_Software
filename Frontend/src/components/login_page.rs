@@ -10,7 +10,9 @@ use web_sys::RequestCredentials;
 // hashing
 use argon2::{Argon2, PasswordHash, PasswordHasher, password_hash::Salt};
 
+use super::notice::{error, NoticeSender};
 use crate::AuthState;
+use crate::config::api;
 
 #[function_component(LoginPage)]
 pub fn login_page() -> Html {
@@ -18,6 +20,7 @@ pub fn login_page() -> Html {
     let auth_state = use_context::<UseStateHandle<AuthState>>()
             .expect("AuthState context not found");
     
+    let notify = use_context::<NoticeSender>().expect("NoticeSender context not found");
     let username_input_ref = use_node_ref();
     let password_input_ref = use_node_ref();
 
@@ -30,6 +33,7 @@ pub fn login_page() -> Html {
         Callback::from(move |_| {
 
             let auth_state = auth_state.clone();
+            let notify = notify.clone();
             
             let mut username: String = String::new();
             let mut password: String = String::new();
@@ -48,6 +52,10 @@ pub fn login_page() -> Html {
 
             if status_code ==  StatusCode::OK {
                 auth_state.set(AuthState::LoggedIn);
+            } else if status_code == 401 {
+                notify.emit(error("Wrong username or password."));
+            } else {
+                notify.emit(error("Could not reach the backend."));
             }
             });
 
@@ -71,7 +79,7 @@ pub fn login_page() -> Html {
 async fn verify_login(username: String, password: String) -> u16 {
     let hash: PasswordHash<'static> = hash_password(password);
    
-    let response = Request::post("https://127.0.0.1:8000/verify-login")
+    let response = Request::post(&api("/verify-login"))
             .credentials(web_sys::RequestCredentials::Include)
             .header("Content-Type", "application/json")
             .body(format!(r#"{{
@@ -81,10 +89,12 @@ async fn verify_login(username: String, password: String) -> u16 {
                 "#))
             .expect("wrong formatting!")
             .send()
-            .await
-            .unwrap();
-    
-        response.status()
+            .await;
+
+    match response {
+        Ok(response) => response.status(),
+        Err(_) => 0,
+    }
 }
 
 fn hash_password(password: String) -> PasswordHash<'static> {

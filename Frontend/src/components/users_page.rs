@@ -7,6 +7,8 @@ use chrono::prelude::*;
 use web_sys::{window, HtmlInputElement, HtmlSelectElement};
 
 use gloo_net::http::Request;
+use crate::config::api;
+use super::notice::{error as notice_error, success as notice_success, NoticeSender};
 
 const DAY_NAMES: [&str; 7] = [
     "Monday",
@@ -105,6 +107,7 @@ struct User {
 
 #[function_component(UsersPage)]
 pub fn users_page() -> Html {
+    let notify = use_context::<NoticeSender>().expect("NoticeSender context not found");
     let users = use_state(Vec::<User>::new);
 
     {
@@ -169,7 +172,7 @@ pub fn users_page() -> Html {
 
         Callback::from(move |_| {
             door_access_list.set(Vec::new());
-            finger_ids.set(vec![latest_id]);
+            finger_ids.set(Vec::new());
             fingerprint_user_id.set(latest_id);
             show_add_panel.set(true);
         })
@@ -245,7 +248,9 @@ pub fn users_page() -> Html {
         let finger_ids = finger_ids.clone();
         let users = users.clone();
 
+        let notify = notify.clone();
         Callback::from(move |_| {
+            let notify = notify.clone();
             let first_name_input_ref = first_name_input_ref_cb.clone();
             let last_name_input_ref = last_name_input_ref_cb.clone();
             let admin_input_ref = admin_input_ref_cb.clone();
@@ -304,23 +309,16 @@ pub fn users_page() -> Html {
                     .await;
 
                     if result {
+                        notify.emit(notice_success("User added."));
                         refresh_users(users).await;
                     } else {
-                        window()
-                            .unwrap()
-                            .alert_with_message(
-                                "Could not add user. The ID may already exist or the server rejected the request.",
-                            )
-                            .ok();
+                        notify.emit(notice_error("Could not add user. The ID may already exist or the server rejected the request."));
                     }
                 });
 
                 show_add_panel.set(false);
             } else {
-                window()
-                    .unwrap()
-                    .alert_with_message("First and last name are required.")
-                    .ok();
+                notify.emit(notice_error("First and last name are required."));
             }
         })
     };
@@ -328,7 +326,9 @@ pub fn users_page() -> Html {
     let delete_user_button_event = {
         let users = users.clone();
 
+        let notify = notify.clone();
         Callback::from(move |id: u32| {
+            let notify = notify.clone();
             let users = users.clone();
 
             let confirmed = window()
@@ -338,11 +338,10 @@ pub fn users_page() -> Html {
 
             if confirmed {
                 spawn_local(async move {
-                    if !delete_user(id).await {
-                        window()
-                            .unwrap()
-                            .alert_with_message("Could not delete user.")
-                            .ok();
+                    if delete_user(id).await {
+                        notify.emit(notice_success("User deleted."));
+                    } else {
+                        notify.emit(notice_error("Could not delete user."));
                     }
 
                     refresh_users(users).await;
@@ -358,7 +357,9 @@ pub fn users_page() -> Html {
         let finger_ids = finger_ids.clone();
         let users = users.clone();
 
+        let notify = notify.clone();
         Callback::from(move |_| {
+            let notify = notify.clone();
             let first_name = first_name_input_ref_cb_clone
                 .cast::<HtmlInputElement>()
                 .map(|input| input.value().trim().to_string())
@@ -390,10 +391,7 @@ pub fn users_page() -> Html {
             );
 
             if first_name.is_empty() || last_name.is_empty() {
-                window()
-                    .unwrap()
-                    .alert_with_message("First and last name are required.")
-                    .ok();
+                notify.emit(notice_error("First and last name are required."));
 
                 return;
             }
@@ -417,12 +415,10 @@ pub fn users_page() -> Html {
                 .await;
 
                 if result {
+                    notify.emit(notice_success("User saved."));
                     refresh_users(users).await;
                 } else {
-                    window()
-                        .unwrap()
-                        .alert_with_message("Could not save user changes.")
-                        .ok();
+                    notify.emit(notice_error("Could not save user changes."));
                 }
             });
 
@@ -435,7 +431,9 @@ pub fn users_page() -> Html {
         let doors = doors.clone();
         let user_id = *fingerprint_user_id;
 
+        let notify = notify.clone();
         Callback::from(move |_| {
+            let notify = notify.clone();
             let selected_id = fingerprint_door_select_ref
                 .cast::<HtmlSelectElement>()
                 .and_then(|select| select.value().parse::<u32>().ok());
@@ -448,23 +446,65 @@ pub fn users_page() -> Html {
             match door_ip {
                 Some(door_ip) => {
                     spawn_local(async move {
-                        if let Err(error) = get_new_fingerprint(&door_ip, user_id).await {
-                            window()
-                                .unwrap()
-                                .alert_with_message(&format!(
+                        let Some(finger_id) = fetch_next_finger_id().await else {
+                            notify.emit(notice_error("Could not get a free finger ID."));
+                            return;
+                        };
+
+                        match get_new_fingerprint(&door_ip, user_id, finger_id).await {
+                            Ok(()) => notify.emit(notice_success(format!(
+                                "Enrollment of finger {finger_id} started. Place the finger on the scanner, then press Refresh."
+                            ))),
+                            Err(error) => {
+                                notify.emit(notice_error(format!(
                                     "Fingerprint enrollment request failed: {error}"
-                                ))
-                                .ok();
+                                )));
+                            }
                         }
                     });
                 }
                 None => {
-                    window()
-                        .unwrap()
-                        .alert_with_message("Please select a door to scan from.")
-                        .unwrap();
+                    notify.emit(notice_error("Please select a door to scan from."));
                 }
             }
+        })
+    };
+
+    let delete_finger_button_event = {
+        let users = users.clone();
+        let notify = notify.clone();
+
+        Callback::from(move |(user_id, finger_id): (u32, u32)| {
+            let confirmed = window()
+                .unwrap()
+                .confirm_with_message(&format!("Delete fingerprint {finger_id}?"))
+                .unwrap();
+
+            if !confirmed {
+                return;
+            }
+
+            let users = users.clone();
+            let notify = notify.clone();
+
+            spawn_local(async move {
+                if delete_finger(user_id, finger_id).await {
+                    notify.emit(notice_success("Fingerprint deleted."));
+                } else {
+                    notify.emit(notice_error("Could not delete fingerprint."));
+                }
+
+                refresh_users(users).await;
+            });
+        })
+    };
+
+    let refresh_fingers_button_event = {
+        let users = users.clone();
+
+        Callback::from(move |_| {
+            let users = users.clone();
+            spawn_local(async move { refresh_users(users).await });
         })
     };
 
@@ -640,6 +680,21 @@ pub fn users_page() -> Html {
         </div>
     };
 
+    // The fingers come from the server's list (not the local form state), so
+    // they are up to date after an enrollment and a refresh.
+    let enrolled_fingers: Vec<u32> = users
+        .iter()
+        .find(|user| user.id == *id_from_table)
+        .map(|user| user.finger_ids.clone())
+        .unwrap_or_default();
+
+    // Fingers can only be enrolled for a user that already exists.
+    let fingerprint_hint: Html = html! {
+        <div class="fingerprint-scan">
+            {"Save the user first, then edit it to add fingerprints."}
+        </div>
+    };
+
     let fingerprint_section: Html = html! {
         <div class="fingerprint-scan">
             <select
@@ -661,21 +716,35 @@ pub fn users_page() -> Html {
                 onclick={get_new_fingerprint_button_event}
                 disabled={doors.is_empty()}
             >
-                {"Scan fingerprint"}
+                {"Add fingerprint"}
             </button>
 
-            <span>
+            <button onclick={refresh_fingers_button_event}>
+                {"Refresh"}
+            </button>
+
+            <ul>
                 {
-                    format!(
-                        "Finger IDs: {}",
-                        finger_ids
-                            .iter()
-                            .map(|finger_id| finger_id.to_string())
-                            .collect::<Vec<String>>()
-                            .join(", ")
-                    )
+                    if enrolled_fingers.is_empty() {
+                        html! { <li>{"No fingerprints enrolled."}</li> }
+                    } else {
+                        enrolled_fingers.iter().map(|finger_id| {
+                            let finger_id = *finger_id;
+                            let user_id = *id_from_table;
+                            let delete = delete_finger_button_event.clone();
+
+                            html! {
+                                <li>
+                                    { format!("Finger {finger_id} ") }
+                                    <button onclick={Callback::from(move |_| delete.emit((user_id, finger_id)))}>
+                                        {"Remove"}
+                                    </button>
+                                </li>
+                            }
+                        }).collect::<Html>()
+                    }
                 }
-            </span>
+            </ul>
         </div>
     };
 
@@ -746,7 +815,7 @@ pub fn users_page() -> Html {
                             </label>
                         </div>
 
-                        { fingerprint_section.clone() }
+                        { fingerprint_hint.clone() }
                         { door_access_section.clone() }
 
                         <div>
@@ -957,8 +1026,36 @@ fn read_open_duration(hours_ref: &NodeRef, minutes_ref: &NodeRef) -> u32 {
         .saturating_add(read(minutes_ref))
 }
 
-async fn get_new_fingerprint(door_ip: &str, user_id: u32) -> Result<(), String> {
-    let url = format!("https://{door_ip}:8000/get-fingerprint/?user_id={user_id}");
+async fn fetch_next_finger_id() -> Option<u32> {
+    let response = Request::get(&api("/next-finger-id"))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+        .ok()?;
+
+    if !response.ok() {
+        return None;
+    }
+
+    response.json::<u32>().await.ok()
+}
+
+async fn delete_finger(user_id: u32, finger_id: u32) -> bool {
+    match Request::delete(&api(&format!("/delete-finger/{user_id}/{finger_id}")))
+        .credentials(web_sys::RequestCredentials::Include)
+        .send()
+        .await
+    {
+        Ok(response) => response.ok(),
+        Err(_) => false,
+    }
+}
+
+async fn get_new_fingerprint(door_ip: &str, user_id: u32, finger_id: u32) -> Result<(), String> {
+    let url = format!(
+        "https://{door_ip}:{}/enroll-start/{user_id}/{finger_id}",
+        crate::config::DOOR_PORT
+    );
 
     let response = Request::get(url.as_str())
         .send()
@@ -979,7 +1076,7 @@ async fn refresh_users(users: UseStateHandle<Vec<User>>) {
 }
 
 async fn fetch_data() -> Vec<User> {
-    let response = Request::get("https://127.0.0.1:8000/users-data")
+    let response = Request::get(&api("/users-data"))
         .credentials(web_sys::RequestCredentials::Include)
         .send()
         .await
@@ -989,7 +1086,7 @@ async fn fetch_data() -> Vec<User> {
 }
 
 async fn fetch_doors() -> Vec<DoorOption> {
-    let response = Request::get("https://127.0.0.1:8000/doors-data")
+    let response = Request::get(&api("/doors-data"))
         .credentials(web_sys::RequestCredentials::Include)
         .send()
         .await
@@ -1025,7 +1122,7 @@ async fn add_user(
         return false;
     };
 
-    match Request::put(format!("https://127.0.0.1:8000/add-user/{id}").as_str())
+    match Request::put(&api(&format!("/add-user/{id}")))
         .credentials(web_sys::RequestCredentials::Include)
         .header("Content-Type", "application/json")
         .body(body)
@@ -1065,7 +1162,7 @@ async fn edit_user(
         return false;
     };
 
-    match Request::post(format!("https://127.0.0.1:8000/edit-user/{id}").as_str())
+    match Request::post(&api(&format!("/edit-user/{id}")))
         .credentials(web_sys::RequestCredentials::Include)
         .header("Content-Type", "application/json")
         .body(body)
@@ -1079,7 +1176,7 @@ async fn edit_user(
 }
 
 async fn delete_user(id: u32) -> bool {
-    match Request::delete(format!("https://127.0.0.1:8000/delete-user/{id}").as_str())
+    match Request::delete(&api(&format!("/delete-user/{id}")))
         .credentials(web_sys::RequestCredentials::Include)
         .send()
         .await

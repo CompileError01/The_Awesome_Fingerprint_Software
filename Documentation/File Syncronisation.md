@@ -15,3 +15,5 @@
 - Detect change (f.e. a user gets added)
 - Send a http request to each door pi to fetch the new folder
 - Replace the old folder with the new one but keep the old one as backup
+
+> The detailed, current design is in [[Synchronisation]].
